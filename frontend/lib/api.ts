@@ -158,3 +158,185 @@ export async function queryMediaTask(taskId: string, wait = false) {
     `/api/media/tasks/${encodeURIComponent(taskId)}?wait=${wait}`
   );
 }
+
+export async function queryArkMediaTask(taskId: string) {
+  return request<Record<string, unknown>>(
+    `/api/media/ark/tasks/${encodeURIComponent(taskId)}`
+  );
+}
+
+export async function getTeacherProfile(sessionKey: string) {
+  return request<{ status: string; profile: Record<string, unknown> }>(
+    `/api/teacher/profile?session_key=${encodeURIComponent(sessionKey)}`
+  );
+}
+
+export async function getTeacherQuestionnaire(sessionKey: string) {
+  return request<{ status: string; missing_fields: string[]; profile: Record<string, unknown>; questions: Record<string, string> }>(
+    `/api/teacher/profile/questionnaire?session_key=${encodeURIComponent(sessionKey)}`
+  );
+}
+
+export async function updateTeacherProfile(payload: Record<string, unknown>) {
+  return request<{ status: string; profile: Record<string, unknown> }>("/api/teacher/profile", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function createStoryboard(payload: {
+  lesson_plan: string;
+  style?: string;
+  duration_seconds?: number;
+}) {
+  return request<{ status: string; storyboard: Record<string, unknown> }>("/api/storyboards", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getStoryboard(storyboardId: string) {
+  return request<{ status: string; storyboard: Record<string, unknown> }>(
+    `/api/storyboards/${encodeURIComponent(storyboardId)}`
+  );
+}
+
+export async function editStoryboardSegment(storyboardId: string, segmentNum: number, payload: Record<string, unknown>) {
+  return request<{ status: string; storyboard: Record<string, unknown> }>(
+    `/api/storyboards/${encodeURIComponent(storyboardId)}/segments/${segmentNum}`,
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function confirmStoryboard(storyboardId: string) {
+  return request<{ status: string; storyboard: Record<string, unknown> }>(
+    `/api/storyboards/${encodeURIComponent(storyboardId)}/confirm`,
+    { method: "POST" }
+  );
+}
+
+export async function generateVideoFromStoryboard(storyboardId: string, payload: Record<string, unknown>) {
+  return request<{ status: string; generation: Record<string, unknown> }>(
+    `/api/storyboards/${encodeURIComponent(storyboardId)}/generate-video`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function listVideos() {
+  return request<{ status: string; videos: Array<Record<string, unknown>> }>("/api/videos");
+}
+
+export async function saveVideo(payload: Record<string, unknown>) {
+  return request<{ status: string; video: Record<string, unknown> }>("/api/videos", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function importLocalVideo(payload: Record<string, unknown>) {
+  return request<{ status: string; video: Record<string, unknown> }>("/api/videos/import-local", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function recommendVideos(query: string, topK = 5) {
+  return request<{ status: string; results: Array<Record<string, unknown>> }>(
+    `/api/videos/recommend?query=${encodeURIComponent(query)}&top_k=${topK}`
+  );
+}
+
+export async function exportLessonVideo(payload: Record<string, unknown>) {
+  return request<{ status: string; format: string; path: string }>("/api/export/lesson-video", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function generateAdvancedLesson(payload: {
+  session_key?: string;
+  subject: string;
+  grade: string;
+  topic: string;
+  duration_minutes: number;
+  learning_objectives?: string[];
+  prior_knowledge?: string[];
+  misconceptions?: string[];
+  interests?: string[];
+  key_points?: string[];
+  difficulties?: string[];
+  teaching_mode?: string;
+  selected_activities?: string[];
+  needs_quiz?: boolean;
+  needs_rubric?: boolean;
+  needs_differentiation?: boolean;
+  references?: string[];
+  language?: "zh" | "en";
+}) {
+  return request<{
+    status: string;
+    lesson_plan: Record<string, unknown>;
+    lesson_markdown: string;
+    generation_prompt: string;
+    validation_report: Record<string, unknown>;
+    validation_passed: boolean;
+    suggestions: string[];
+  }>("/api/lessons/generate-advanced", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listLessonTemplates(params?: {
+  subject?: string;
+  grade?: string;
+  teaching_mode?: string;
+  topic?: string;
+  limit?: number;
+}) {
+  const q = new URLSearchParams();
+  if (params?.subject) q.set("subject", params.subject);
+  if (params?.grade) q.set("grade", params.grade);
+  if (params?.teaching_mode) q.set("teaching_mode", params.teaching_mode);
+  if (params?.topic) q.set("topic", params.topic);
+  if (params?.limit) q.set("limit", String(params.limit));
+  const suffix = q.toString() ? `?${q.toString()}` : "";
+  return request<{ status: string; count: number; templates: Array<Record<string, unknown>> }>(
+    `/api/templates/lessons${suffix}`
+  );
+}
+
+export async function listActivityPacks(params?: {
+  subject?: string;
+  teaching_mode?: string;
+  limit?: number;
+}) {
+  const q = new URLSearchParams();
+  if (params?.subject) q.set("subject", params.subject);
+  if (params?.teaching_mode) q.set("teaching_mode", params.teaching_mode);
+  if (params?.limit) q.set("limit", String(params.limit));
+  const suffix = q.toString() ? `?${q.toString()}` : "";
+  return request<{ status: string; count: number; activities: Array<Record<string, unknown>> }>(
+    `/api/templates/activities${suffix}`
+  );
+}
+
+export async function createLessonTemplate(payload: Record<string, unknown>) {
+  return request<{ status: string; template: Record<string, unknown> }>("/api/templates/lessons", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function createActivityPack(payload: Record<string, unknown>) {
+  return request<{ status: string; activity: Record<string, unknown> }>("/api/templates/activities", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}

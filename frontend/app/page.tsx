@@ -3,12 +3,14 @@
 import {
   Button,
   Card,
+  Checkbox,
   Col,
   Divider,
   Input,
   Layout,
   List,
   Segmented,
+  Select,
   Row,
   Space,
   Tag,
@@ -24,11 +26,26 @@ import remarkGfm from "remark-gfm";
 import { useEffect, useRef, useState } from "react";
 import {
   clearChatHistory,
+  confirmStoryboard,
+  createStoryboard,
+  editStoryboardSegment,
+  exportLessonVideo,
+  generateAdvancedLesson,
   getConfig,
+  getTeacherQuestionnaire,
   getMcpConfig,
+  getTeacherProfile,
+  getStoryboard,
   getSkill,
   getChatHistory,
   getSystemInfo,
+  generateVideoFromStoryboard,
+  importLocalVideo,
+  listActivityPacks,
+  listLessonTemplates,
+  listVideos,
+  recommendVideos,
+  queryArkMediaTask,
   queryDocuments,
   listDocuments,
   listFiles,
@@ -52,14 +69,16 @@ type ChatTrace = { kind: string; emoji: string; title: string; content: string }
 type UIChatMessage = ChatMessage & { traces?: ChatTrace[]; timestamp?: string };
 type SkillItem = { name: string; path: string; source: string };
 type MCPItem = { name: string; type: string; url?: string; command?: string };
-type NavKey = "chat" | "config" | "skills" | "files" | "docs";
+type NavKey = "chat" | "lesson" | "config" | "skills" | "files" | "docs" | "videos";
 
 const NAV_ITEMS: Array<{ key: NavKey; icon: string; label: string }> = [
   { key: "chat", icon: "💬", label: "对话" },
+  { key: "lesson", icon: "🧠", label: "高级教案向导" },
   { key: "config", icon: "⚙️", label: "API 配置" },
   { key: "skills", icon: "🧩", label: "Skills / MCP" },
   { key: "files", icon: "📁", label: "本地文件" },
   { key: "docs", icon: "📚", label: "文档库" },
+  { key: "videos", icon: "🎬", label: "视频制作" },
 ];
 
 export default function HomePage() {
@@ -102,6 +121,49 @@ export default function HomePage() {
   const [docsQuery, setDocsQuery] = useState("");
   const [docsResults, setDocsResults] = useState<Array<Record<string, unknown>>>([]);
 
+  // Lesson Wizard
+  const [lessonSubject, setLessonSubject] = useState("数学");
+  const [lessonGrade, setLessonGrade] = useState("7年级");
+  const [lessonDuration, setLessonDuration] = useState(45);
+  const [lessonTopic, setLessonTopic] = useState("");
+  const [lessonObjectivesText, setLessonObjectivesText] = useState("学生能够通过实例归纳一次函数特征\n学生能够在新情境中判断函数关系");
+  const [lessonPriorText, setLessonPriorText] = useState("已掌握坐标系基础\n理解变量和常量概念");
+  const [lessonMisText, setLessonMisText] = useState("容易把线性关系与比例关系混淆");
+  const [lessonInterestText, setLessonInterestText] = useState("对生活中的打车计费问题感兴趣");
+  const [lessonMode, setLessonMode] = useState("讲授型");
+  const [lessonKeyPointsText, setLessonKeyPointsText] = useState("一次函数定义\n图像与解析式对应");
+  const [lessonDifficultiesText, setLessonDifficultiesText] = useState("从情境抽象出函数模型");
+  const [lessonActivities, setLessonActivities] = useState<string[]>([]);
+  const [lessonActivityOptions, setLessonActivityOptions] = useState<Array<{ label: string; value: string }>>([]);
+  const [lessonNeedsQuiz, setLessonNeedsQuiz] = useState(true);
+  const [lessonNeedsRubric, setLessonNeedsRubric] = useState(true);
+  const [lessonNeedsDiff, setLessonNeedsDiff] = useState(true);
+  const [lessonGeneratedMarkdown, setLessonGeneratedMarkdown] = useState("");
+  const [lessonPrompt, setLessonPrompt] = useState("");
+  const [lessonValidationJson, setLessonValidationJson] = useState("{}");
+  const [lessonTemplatesJson, setLessonTemplatesJson] = useState("[]");
+
+  // Videos
+  const [teacherProfileJson, setTeacherProfileJson] = useState("{}");
+  const [questionnaireMissing, setQuestionnaireMissing] = useState<string[]>([]);
+  const [storyboardId, setStoryboardId] = useState("");
+  const [storyboardJson, setStoryboardJson] = useState("{}");
+  const [storyboardLesson, setStoryboardLesson] = useState("");
+  const [segmentNum, setSegmentNum] = useState(1);
+  const [segmentPatchJson, setSegmentPatchJson] = useState("{}");
+  const [videoTaskId, setVideoTaskId] = useState("");
+  const [videoTaskJson, setVideoTaskJson] = useState("{}");
+  const [videoListJson, setVideoListJson] = useState("{}");
+  const [localVideoPath, setLocalVideoPath] = useState("videos/sample.mp4");
+  const [localVideoName, setLocalVideoName] = useState("本地教学视频");
+  const [localVideoDesc, setLocalVideoDesc] = useState("");
+  const [recommendQueryText, setRecommendQueryText] = useState("");
+  const [recommendJson, setRecommendJson] = useState("{}");
+  const [exportLessonContent, setExportLessonContent] = useState("");
+  const [exportMappingsJson, setExportMappingsJson] = useState("[]");
+  const [exportFormat, setExportFormat] = useState("markdown");
+  const [exportResult, setExportResult] = useState("{}");
+
   useEffect(() => {
     void (async () => {
       try {
@@ -139,6 +201,10 @@ export default function HomePage() {
       }
     })();
   }, [sessionKey]);
+
+  useEffect(() => {
+    void onLoadActivityPack();
+  }, [lessonMode, lessonSubject]);
 
   // Auto-scroll chat to bottom
   useEffect(() => {
@@ -296,6 +362,89 @@ export default function HomePage() {
     }
   }
 
+  function splitLines(text: string): string[] {
+    return text
+      .split(/\r?\n/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+  }
+
+  async function onLoadActivityPack() {
+    setBusy(true);
+    try {
+      const out = await listActivityPacks({ teaching_mode: lessonMode, subject: lessonSubject, limit: 30 });
+      const rows = out.activities || [];
+      const options = rows
+        .map((x) => String(x.activity || ""))
+        .filter(Boolean)
+        .map((x) => ({ label: x, value: x }));
+      setLessonActivityOptions(options);
+      if (!lessonActivities.length) {
+        setLessonActivities(options.slice(0, 3).map((x) => x.value));
+      }
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onFindTemplates() {
+    setBusy(true);
+    try {
+      const out = await listLessonTemplates({
+        subject: lessonSubject,
+        grade: lessonGrade,
+        teaching_mode: lessonMode,
+        topic: lessonTopic,
+        limit: 8,
+      });
+      setLessonTemplatesJson(JSON.stringify(out.templates || [], null, 2));
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onGenerateAdvancedLesson() {
+    if (!lessonTopic.trim()) {
+      void message.warning("请先填写课题名称");
+      return;
+    }
+    setBusy(true);
+    try {
+      const out = await generateAdvancedLesson({
+        session_key: sessionKey,
+        subject: lessonSubject,
+        grade: lessonGrade,
+        topic: lessonTopic,
+        duration_minutes: Number(lessonDuration || 45),
+        learning_objectives: splitLines(lessonObjectivesText),
+        prior_knowledge: splitLines(lessonPriorText),
+        misconceptions: splitLines(lessonMisText),
+        interests: splitLines(lessonInterestText),
+        key_points: splitLines(lessonKeyPointsText),
+        difficulties: splitLines(lessonDifficultiesText),
+        teaching_mode: lessonMode,
+        selected_activities: lessonActivities,
+        needs_quiz: lessonNeedsQuiz,
+        needs_rubric: lessonNeedsRubric,
+        needs_differentiation: lessonNeedsDiff,
+        language: "zh",
+      });
+      setLessonGeneratedMarkdown(out.lesson_markdown || "");
+      setLessonPrompt(out.generation_prompt || "");
+      setLessonValidationJson(JSON.stringify(out.validation_report || {}, null, 2));
+      setExportLessonContent(out.lesson_markdown || "");
+      void message.success(out.validation_passed ? "教案生成完成（已通过校验）" : "教案生成完成（存在待优化项）");
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const uploadProps: UploadProps = {
     fileList,
     multiple: true,
@@ -341,6 +490,176 @@ export default function HomePage() {
 
       setFileList([]);
       await refreshLists();
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function loadTeacherProfile() {
+    setBusy(true);
+    try {
+      const [profile, questionnaire] = await Promise.all([
+        getTeacherProfile(sessionKey),
+        getTeacherQuestionnaire(sessionKey),
+      ]);
+      setTeacherProfileJson(JSON.stringify(profile.profile || {}, null, 2));
+      setQuestionnaireMissing(questionnaire.missing_fields || []);
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onCreateStoryboard() {
+    if (!storyboardLesson.trim()) {
+      void message.warning("请先粘贴教案内容");
+      return;
+    }
+    setBusy(true);
+    try {
+      const out = await createStoryboard({ lesson_plan: storyboardLesson });
+      const sb = out.storyboard || {};
+      setStoryboardId(String(sb.id || ""));
+      setStoryboardJson(JSON.stringify(sb, null, 2));
+      void message.success("已生成分镜草案");
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onReloadStoryboard() {
+    if (!storyboardId.trim()) return;
+    setBusy(true);
+    try {
+      const out = await getStoryboard(storyboardId);
+      setStoryboardJson(JSON.stringify(out.storyboard || {}, null, 2));
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onPatchSegment() {
+    if (!storyboardId.trim()) {
+      void message.warning("请先填写 storyboard ID");
+      return;
+    }
+    setBusy(true);
+    try {
+      const patch = JSON.parse(segmentPatchJson || "{}") as Record<string, unknown>;
+      const out = await editStoryboardSegment(storyboardId, segmentNum, patch);
+      setStoryboardJson(JSON.stringify(out.storyboard || {}, null, 2));
+      void message.success("分镜已更新");
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onConfirmStoryboard() {
+    if (!storyboardId.trim()) return;
+    setBusy(true);
+    try {
+      const out = await confirmStoryboard(storyboardId);
+      setStoryboardJson(JSON.stringify(out.storyboard || {}, null, 2));
+      void message.success("分镜已确认");
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onGenerateVideoFromStoryboard() {
+    if (!storyboardId.trim()) return;
+    setBusy(true);
+    try {
+      const out = await generateVideoFromStoryboard(storyboardId, { only_selected: true });
+      const generation = out.generation || {};
+      setVideoTaskJson(JSON.stringify(generation, null, 2));
+      const maybeTask = String((generation as Record<string, unknown>).task_id || "");
+      if (maybeTask) setVideoTaskId(maybeTask);
+      void message.success("已提交视频任务");
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onQueryTask() {
+    if (!videoTaskId.trim()) return;
+    setBusy(true);
+    try {
+      const out = await queryArkMediaTask(videoTaskId);
+      setVideoTaskJson(JSON.stringify(out, null, 2));
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onImportLocalVideo() {
+    setBusy(true);
+    try {
+      await importLocalVideo({
+        path: localVideoPath,
+        name: localVideoName,
+        description: localVideoDesc,
+      });
+      void message.success("本地视频已导入");
+      await onListVideos();
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onListVideos() {
+    setBusy(true);
+    try {
+      const out = await listVideos();
+      setVideoListJson(JSON.stringify(out.videos || [], null, 2));
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onRecommendVideos() {
+    if (!recommendQueryText.trim()) return;
+    setBusy(true);
+    try {
+      const out = await recommendVideos(recommendQueryText);
+      setRecommendJson(JSON.stringify(out.results || [], null, 2));
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onExportLessonVideo() {
+    setBusy(true);
+    try {
+      const mappings = JSON.parse(exportMappingsJson || "[]") as Array<Record<string, string>>;
+      const out = await exportLessonVideo({
+        lesson_content: exportLessonContent,
+        mappings,
+        format: exportFormat,
+      });
+      setExportResult(JSON.stringify(out, null, 2));
+      void message.success("导出完成");
     } catch (err) {
       void message.error(String(err));
     } finally {
@@ -494,6 +813,137 @@ export default function HomePage() {
                   发送
                 </Button>
               </div>
+            </div>
+          )}
+
+          {nav === "lesson" && (
+            <div className="page-section">
+              <Title level={4}>高级教案生成向导</Title>
+              <Paragraph type="secondary">
+                通过结构化表单一次性补齐教学关键信息，系统将自动合成专业提示词、生成详细教案并执行教学逻辑校验。
+              </Paragraph>
+
+              <Row gutter={[16, 16]}>
+                <Col xs={24} lg={12}>
+                  <Card title="1) 基础信息" size="small">
+                    <Space direction="vertical" style={{ width: "100%" }}>
+                      <Select
+                        value={lessonSubject}
+                        onChange={setLessonSubject}
+                        options={[
+                          { label: "语文", value: "语文" },
+                          { label: "数学", value: "数学" },
+                          { label: "英语", value: "英语" },
+                          { label: "物理", value: "物理" },
+                          { label: "化学", value: "化学" },
+                          { label: "生物", value: "生物" },
+                        ]}
+                      />
+                      <Input value={lessonGrade} onChange={(e: ChangeEvent<HTMLInputElement>) => setLessonGrade(e.target.value)} placeholder="年级/学段，如 7年级" />
+                      <Input type="number" value={String(lessonDuration)} onChange={(e: ChangeEvent<HTMLInputElement>) => setLessonDuration(Number(e.target.value || "45"))} addonAfter="分钟" />
+                      <Input value={lessonTopic} onChange={(e: ChangeEvent<HTMLInputElement>) => setLessonTopic(e.target.value)} placeholder="课题名称（必填）" />
+                    </Space>
+                  </Card>
+                </Col>
+
+                <Col xs={24} lg={12}>
+                  <Card title="2) 核心目标（学生能够…）" size="small">
+                    <Input.TextArea
+                      rows={8}
+                      value={lessonObjectivesText}
+                      onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setLessonObjectivesText(e.target.value)}
+                      placeholder={"每行一个目标，例如：\n学生能够通过实验数据归纳出浮力定律"}
+                    />
+                  </Card>
+                </Col>
+              </Row>
+
+              <Row gutter={[16, 16]} style={{ marginTop: 8 }}>
+                <Col xs={24} lg={8}>
+                  <Card title="3) 学情分析：已有基础" size="small">
+                    <Input.TextArea rows={7} value={lessonPriorText} onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setLessonPriorText(e.target.value)} placeholder="每行一个描述" />
+                  </Card>
+                </Col>
+                <Col xs={24} lg={8}>
+                  <Card title="4) 学情分析：常见误区" size="small">
+                    <Input.TextArea rows={7} value={lessonMisText} onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setLessonMisText(e.target.value)} placeholder="每行一个误区" />
+                  </Card>
+                </Col>
+                <Col xs={24} lg={8}>
+                  <Card title="5) 学情分析：兴趣点" size="small">
+                    <Input.TextArea rows={7} value={lessonInterestText} onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setLessonInterestText(e.target.value)} placeholder="每行一个兴趣点" />
+                  </Card>
+                </Col>
+              </Row>
+
+              <Row gutter={[16, 16]} style={{ marginTop: 8 }}>
+                <Col xs={24} lg={12}>
+                  <Card title="6) 教学重难点" size="small">
+                    <Space direction="vertical" style={{ width: "100%" }}>
+                      <Input.TextArea rows={4} value={lessonKeyPointsText} onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setLessonKeyPointsText(e.target.value)} placeholder="重点（每行一条）" />
+                      <Input.TextArea rows={4} value={lessonDifficultiesText} onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setLessonDifficultiesText(e.target.value)} placeholder="难点（每行一条）" />
+                    </Space>
+                  </Card>
+                </Col>
+                <Col xs={24} lg={12}>
+                  <Card title="7) 教学模式与关键活动" size="small">
+                    <Space direction="vertical" style={{ width: "100%" }}>
+                      <Select
+                        value={lessonMode}
+                        onChange={setLessonMode}
+                        options={[
+                          { label: "讲授型", value: "讲授型" },
+                          { label: "探究发现式", value: "探究发现式" },
+                          { label: "小组合作式", value: "小组合作式" },
+                          { label: "项目式", value: "项目式" },
+                          { label: "翻转课堂", value: "翻转课堂" },
+                        ]}
+                      />
+                      <Select
+                        mode="multiple"
+                        allowClear
+                        placeholder="勾选关键活动"
+                        value={lessonActivities}
+                        onChange={(vals) => setLessonActivities(vals)}
+                        options={lessonActivityOptions}
+                      />
+                      <Button onClick={() => void onLoadActivityPack()} loading={busy}>刷新活动包建议</Button>
+                    </Space>
+                  </Card>
+                </Col>
+              </Row>
+
+              <Row gutter={[16, 16]} style={{ marginTop: 8 }}>
+                <Col xs={24} lg={12}>
+                  <Card title="8) 评估要求" size="small">
+                    <Space direction="vertical">
+                      <Checkbox checked={lessonNeedsQuiz} onChange={(e) => setLessonNeedsQuiz(e.target.checked)}>我需要设计随堂测验题</Checkbox>
+                      <Checkbox checked={lessonNeedsRubric} onChange={(e) => setLessonNeedsRubric(e.target.checked)}>我需要小组合作评价量表</Checkbox>
+                      <Checkbox checked={lessonNeedsDiff} onChange={(e) => setLessonNeedsDiff(e.target.checked)}>我需要差异化作业（必做+选做）</Checkbox>
+                    </Space>
+                  </Card>
+                </Col>
+                <Col xs={24} lg={12}>
+                  <Card title="模板库与案例库" size="small">
+                    <Space direction="vertical" style={{ width: "100%" }}>
+                      <Button onClick={() => void onFindTemplates()} loading={busy}>查询相近模板</Button>
+                      <Input.TextArea rows={8} value={lessonTemplatesJson} readOnly />
+                    </Space>
+                  </Card>
+                </Col>
+              </Row>
+
+              <Card title="9) 生成与校验" size="small" style={{ marginTop: 8 }}>
+                <Space direction="vertical" style={{ width: "100%" }}>
+                  <Space wrap>
+                    <Button type="primary" loading={busy} onClick={() => void onGenerateAdvancedLesson()}>生成详细教案</Button>
+                    <Text type="secondary">将自动执行：提示词合成 → 教案生成 → 规则校验</Text>
+                  </Space>
+                  <Input.TextArea rows={12} value={lessonGeneratedMarkdown} readOnly placeholder="生成后的详细教案" />
+                  <Input.TextArea rows={8} value={lessonValidationJson} readOnly placeholder="教学逻辑校验报告" />
+                  <Input.TextArea rows={8} value={lessonPrompt} readOnly placeholder="后端合成的专业提示词" />
+                </Space>
+              </Card>
             </div>
           )}
 
@@ -746,6 +1196,143 @@ export default function HomePage() {
                         )}
                       />
                     )}
+                  </Card>
+                </Col>
+              </Row>
+            </div>
+          )}
+
+          {nav === "videos" && (
+            <div className="page-section">
+              <Title level={4}>视频制作与教案映射</Title>
+              <Paragraph type="secondary">
+                该页面支持教师画像读取、分镜草案编辑确认、任务预览、本地视频复用推荐，以及教案映射导出。
+              </Paragraph>
+
+              <Row gutter={[16, 16]}>
+                <Col xs={24} lg={12}>
+                  <Card title="教师画像" size="small">
+                    <Space direction="vertical" style={{ width: "100%" }}>
+                      <Button onClick={() => void loadTeacherProfile()} loading={busy}>读取画像问卷状态</Button>
+                      <Text type="secondary">待补充字段：{questionnaireMissing.join("、") || "无"}</Text>
+                      <Input.TextArea rows={8} value={teacherProfileJson} readOnly />
+                    </Space>
+                  </Card>
+                </Col>
+                <Col xs={24} lg={12}>
+                  <Card title="分镜草案" size="small">
+                    <Space direction="vertical" style={{ width: "100%" }}>
+                      <Input.TextArea
+                        rows={5}
+                        value={storyboardLesson}
+                        onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setStoryboardLesson(e.target.value)}
+                        placeholder="粘贴教案内容后生成分镜"
+                      />
+                      <Space wrap>
+                        <Button type="primary" loading={busy} onClick={() => void onCreateStoryboard()}>生成分镜草案</Button>
+                        <Input
+                          value={storyboardId}
+                          onChange={(e: ChangeEvent<HTMLInputElement>) => setStoryboardId(e.target.value)}
+                          placeholder="storyboard_id"
+                          style={{ width: 220 }}
+                        />
+                        <Button onClick={() => void onReloadStoryboard()} loading={busy}>刷新分镜</Button>
+                      </Space>
+                      <Input.TextArea rows={10} value={storyboardJson} readOnly />
+                    </Space>
+                  </Card>
+                </Col>
+              </Row>
+
+              <Row gutter={[16, 16]} style={{ marginTop: 8 }}>
+                <Col xs={24} lg={12}>
+                  <Card title="分镜片段编辑与确认" size="small">
+                    <Space direction="vertical" style={{ width: "100%" }}>
+                      <Input
+                        type="number"
+                        value={String(segmentNum)}
+                        onChange={(e: ChangeEvent<HTMLInputElement>) => setSegmentNum(Number(e.target.value || "1"))}
+                        addonBefore="segment"
+                        style={{ width: 180 }}
+                      />
+                      <Input.TextArea
+                        rows={6}
+                        value={segmentPatchJson}
+                        onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setSegmentPatchJson(e.target.value)}
+                        placeholder='例如 {"scene_text":"...","selected":true}'
+                      />
+                      <Space wrap>
+                        <Button onClick={() => void onPatchSegment()} loading={busy}>更新片段</Button>
+                        <Button onClick={() => void onConfirmStoryboard()} loading={busy}>确认分镜</Button>
+                        <Button type="primary" onClick={() => void onGenerateVideoFromStoryboard()} loading={busy}>按选中分镜生成视频</Button>
+                      </Space>
+                    </Space>
+                  </Card>
+                </Col>
+                <Col xs={24} lg={12}>
+                  <Card title="视频任务预览（ARK）" size="small">
+                    <Space direction="vertical" style={{ width: "100%" }}>
+                      <Input
+                        value={videoTaskId}
+                        onChange={(e: ChangeEvent<HTMLInputElement>) => setVideoTaskId(e.target.value)}
+                        placeholder="任务ID，如 cgt-2025..."
+                      />
+                      <Button onClick={() => void onQueryTask()} loading={busy}>查询任务状态</Button>
+                      <Input.TextArea rows={10} value={videoTaskJson} readOnly />
+                    </Space>
+                  </Card>
+                </Col>
+              </Row>
+
+              <Row gutter={[16, 16]} style={{ marginTop: 8 }}>
+                <Col xs={24} lg={12}>
+                  <Card title="本地视频导入与复用推荐" size="small">
+                    <Space direction="vertical" style={{ width: "100%" }}>
+                      <Input value={localVideoPath} onChange={(e: ChangeEvent<HTMLInputElement>) => setLocalVideoPath(e.target.value)} placeholder="工作区内视频路径" />
+                      <Input value={localVideoName} onChange={(e: ChangeEvent<HTMLInputElement>) => setLocalVideoName(e.target.value)} placeholder="视频名称" />
+                      <Input.TextArea rows={3} value={localVideoDesc} onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setLocalVideoDesc(e.target.value)} placeholder="视频说明" />
+                      <Space wrap>
+                        <Button onClick={() => void onImportLocalVideo()} loading={busy}>导入本地视频</Button>
+                        <Button onClick={() => void onListVideos()} loading={busy}>刷新视频库</Button>
+                      </Space>
+                      <Input
+                        value={recommendQueryText}
+                        onChange={(e: ChangeEvent<HTMLInputElement>) => setRecommendQueryText(e.target.value)}
+                        placeholder="输入分镜文本关键词进行复用推荐"
+                      />
+                      <Button onClick={() => void onRecommendVideos()} loading={busy}>推荐可复用视频</Button>
+                      <Input.TextArea rows={7} value={recommendJson} readOnly />
+                      <Input.TextArea rows={6} value={videoListJson} readOnly />
+                    </Space>
+                  </Card>
+                </Col>
+                <Col xs={24} lg={12}>
+                  <Card title="教案阶段与视频映射导出" size="small">
+                    <Space direction="vertical" style={{ width: "100%" }}>
+                      <Input.TextArea
+                        rows={6}
+                        value={exportLessonContent}
+                        onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setExportLessonContent(e.target.value)}
+                        placeholder="教案正文"
+                      />
+                      <Input.TextArea
+                        rows={5}
+                        value={exportMappingsJson}
+                        onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setExportMappingsJson(e.target.value)}
+                        placeholder='映射 JSON，例如 [{"stage":"导入","video_name":"...","video_url":"..."}]'
+                      />
+                      <Segmented
+                        options={[
+                          { label: "Markdown", value: "markdown" },
+                          { label: "DOCX", value: "docx" },
+                          { label: "PDF", value: "pdf" },
+                        ]}
+                        value={exportFormat}
+                        onChange={(val) => setExportFormat(String(val))}
+                      />
+                      <Button type="primary" onClick={() => void onExportLessonVideo()} loading={busy}>导出文档</Button>
+                      <Input.TextArea rows={6} value={exportResult} readOnly />
+                    </Space>
                   </Card>
                 </Col>
               </Row>

@@ -4,16 +4,25 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
+import subprocess
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import uvicorn
+import httpx
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from nanobot.agent.loop import AgentLoop
 from nanobot.agent.skills import SkillsLoader
+from nanobot.agent.tools.lesson_validation import validate_lesson_plan
+from nanobot.agent.tools.teaching_modes import get_mode_activity_pack
+from nanobot.agent.tools.template_recommender import list_activity_packs, list_lesson_templates
 from nanobot.bus.queue import MessageBus
 from nanobot.cli.commands import _make_provider
 from nanobot.config.loader import get_config_path, load_config, save_config, set_config_path
@@ -51,6 +60,331 @@ class SkillUpdateRequest(BaseModel):
 
 class MCPConfigUpdateRequest(BaseModel):
     servers: dict[str, Any] = Field(default_factory=dict)
+
+
+class TeacherProfileUpdateRequest(BaseModel):
+    session_key: str = "web:default"
+    teacher_name: str = ""
+    subject: str = ""
+    grade_level: str = ""
+    teaching_style: str = ""
+    duration_preference: str = ""
+    assessment_preference: str = ""
+    video_style_preference: str = ""
+    special_needs: str = ""
+
+
+class StoryboardSegmentUpdateRequest(BaseModel):
+    scene_text: str | None = None
+    voiceover_full: str | None = None
+    on_screen_text: str | None = None
+    transition: str | None = None
+    duration_sec: int | None = Field(default=None, ge=2, le=120)
+    selected: bool | None = None
+
+
+class StoryboardCreateRequest(BaseModel):
+    lesson_plan: str = Field(min_length=1)
+    style: str = "educational cinematic"
+    duration_seconds: int = Field(default=60, ge=5, le=600)
+
+
+class StoryboardGenerateVideoRequest(BaseModel):
+    style: str = "educational cinematic"
+    ratio: str = "16:9"
+    duration: int = Field(default=5, ge=2, le=10)
+    only_selected: bool = True
+
+
+class VideoLibrarySaveRequest(BaseModel):
+    name: str = Field(min_length=1)
+    description: str = ""
+    task_id: str = ""
+    video_url: str = ""
+    subject: str = ""
+    grade: str = ""
+    tags: list[str] = Field(default_factory=list)
+
+
+class VideoImportLocalRequest(BaseModel):
+    path: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    description: str = ""
+    subject: str = ""
+    grade: str = ""
+    tags: list[str] = Field(default_factory=list)
+
+
+class ExportLessonVideoRequest(BaseModel):
+    lesson_content: str = Field(min_length=1)
+    mappings: list[dict[str, str]] = Field(default_factory=list)
+    format: str = "markdown"
+    title: str = "教案与视频映射"
+
+
+class AdvancedLessonPlanRequest(BaseModel):
+    session_key: str = "web:default"
+    subject: str = Field(min_length=1)
+    grade: str = Field(min_length=1)
+    topic: str = Field(min_length=1)
+    duration_minutes: int = Field(default=45, ge=1, le=300)
+
+    learning_objectives: list[str] = Field(default_factory=list)
+    prior_knowledge: list[str] = Field(default_factory=list)
+    misconceptions: list[str] = Field(default_factory=list)
+    interests: list[str] = Field(default_factory=list)
+
+    key_points: list[str] = Field(default_factory=list)
+    difficulties: list[str] = Field(default_factory=list)
+    teaching_mode: str = "讲授型"
+    selected_activities: list[str] = Field(default_factory=list)
+
+    needs_quiz: bool = False
+    needs_rubric: bool = False
+    needs_differentiation: bool = False
+
+    references: list[str] = Field(default_factory=list)
+    language: str = "zh"
+
+
+class LessonTemplateQueryRequest(BaseModel):
+    subject: str = ""
+    grade: str = ""
+    teaching_mode: str = ""
+    topic: str = ""
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+class ActivityPackQueryRequest(BaseModel):
+    subject: str = ""
+    teaching_mode: str = ""
+    limit: int = Field(default=50, ge=1, le=200)
+
+
+class LessonTemplateCreateRequest(BaseModel):
+    id: str = ""
+    subject: str = Field(min_length=1)
+    grade: str = Field(min_length=1)
+    topic: str = Field(min_length=1)
+    teaching_mode: str = Field(min_length=1)
+    content: str = Field(min_length=1)
+    key_activities: list[str] = Field(default_factory=list)
+    time_allocation: dict[str, int] = Field(default_factory=dict)
+    assessment_type: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    quality_score: float = Field(default=4.0, ge=0.0, le=5.0)
+
+
+class ActivityPackCreateRequest(BaseModel):
+    id: str = ""
+    teaching_mode: str = Field(min_length=1)
+    subject: str = "通用"
+    activity: str = Field(min_length=1)
+    suggested_minutes: int = Field(default=10, ge=1, le=180)
+    grouping: str = "全班"
+    output: str = ""
+    notes: str = ""
+
+
+def _now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _safe_session_name(session_key: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_.-]", "_", session_key)
+
+
+def _workspace_base() -> Path:
+    cfg = runtime.config
+    if not cfg:
+        raise HTTPException(status_code=500, detail="runtime config not ready")
+    return cfg.workspace_path.resolve()
+
+
+def _teacher_profile_path(session_key: str) -> Path:
+    base = _workspace_base()
+    folder = base / "teacher_profiles"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / f"{_safe_session_name(session_key)}.json"
+
+
+def _read_teacher_profile(session_key: str) -> dict[str, Any]:
+    file_path = _teacher_profile_path(session_key)
+    if not file_path.exists():
+        return {"session_key": session_key, "created_at": _now_iso(), "updated_at": _now_iso()}
+    try:
+        payload = json.loads(file_path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            return payload
+    except Exception:
+        pass
+    return {"session_key": session_key, "created_at": _now_iso(), "updated_at": _now_iso()}
+
+
+def _save_teacher_profile(session_key: str, payload: dict[str, Any]) -> dict[str, Any]:
+    current = _read_teacher_profile(session_key)
+    merged = {**current, **payload}
+    merged["session_key"] = session_key
+    merged.setdefault("created_at", _now_iso())
+    merged["updated_at"] = _now_iso()
+    _teacher_profile_path(session_key).write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    return merged
+
+
+def _update_profile_from_message(session_key: str, message: str) -> dict[str, Any]:
+    msg = message.strip()
+    if not msg:
+        return _read_teacher_profile(session_key)
+    updates: dict[str, str] = {}
+
+    # Lightweight heuristics; user can always override via questionnaire endpoint.
+    subject_map = {
+        "数学": "数学", "math": "数学",
+        "物理": "物理", "physics": "物理",
+        "化学": "化学", "chemistry": "化学",
+        "生物": "生物", "biology": "生物",
+        "英语": "英语", "english": "英语",
+        "语文": "语文", "chinese": "语文",
+        "历史": "历史", "history": "历史",
+    }
+    lower = msg.lower()
+    for k, v in subject_map.items():
+        if k in lower or k in msg:
+            updates["subject"] = v
+            break
+
+    grade_match = re.search(r"([1-9]|[1-9][0-2])\s*年级|grade\s*([1-9]|1[0-2])", lower)
+    if grade_match:
+        g = grade_match.group(1) or grade_match.group(2)
+        updates["grade_level"] = f"{g}年级"
+
+    if "探究" in msg or "inquiry" in lower:
+        updates["teaching_style"] = "探究式"
+    elif "讲授" in msg or "lecture" in lower:
+        updates["teaching_style"] = "讲授式"
+    elif "合作" in msg or "collaborative" in lower:
+        updates["teaching_style"] = "合作式"
+
+    duration_match = re.search(r"(\d{2,3})\s*分钟", msg)
+    if duration_match:
+        updates["duration_preference"] = f"{duration_match.group(1)}分钟"
+
+    if "形成性" in msg or "formative" in lower:
+        updates["assessment_preference"] = "形成性评价优先"
+    elif "总结性" in msg or "summative" in lower:
+        updates["assessment_preference"] = "总结性评价优先"
+
+    if not updates:
+        return _read_teacher_profile(session_key)
+    return _save_teacher_profile(session_key, updates)
+
+
+def _storyboards_dir() -> Path:
+    base = _workspace_base()
+    folder = base / "videos" / "storyboards"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _storyboard_path(storyboard_id: str) -> Path:
+    return _storyboards_dir() / f"{storyboard_id}.json"
+
+
+def _load_storyboard(storyboard_id: str) -> dict[str, Any]:
+    path = _storyboard_path(storyboard_id)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="storyboard not found")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"invalid storyboard file: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="invalid storyboard payload")
+    return payload
+
+
+def _save_storyboard(storyboard_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    payload["id"] = storyboard_id
+    payload["updated_at"] = _now_iso()
+    payload.setdefault("created_at", _now_iso())
+    _storyboard_path(storyboard_id).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return payload
+
+
+def _video_library_file() -> Path:
+    base = _workspace_base()
+    folder = base / "videos"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / "library.jsonl"
+
+
+def _templates_dir() -> Path:
+    base = _workspace_base()
+    folder = base / "templates"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _lesson_templates_file() -> Path:
+    return _templates_dir() / "lesson_templates.jsonl"
+
+
+def _activity_packs_file() -> Path:
+    return _templates_dir() / "activity_packs.jsonl"
+
+
+def _append_jsonl(file_path: Path, item: dict[str, Any]) -> dict[str, Any]:
+    with file_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(item, ensure_ascii=False) + "\n")
+    return item
+
+
+def _read_video_library() -> list[dict[str, Any]]:
+    file_path = _video_library_file()
+    if not file_path.exists():
+        return []
+    items: list[dict[str, Any]] = []
+    with open(file_path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+                if isinstance(item, dict) and not item.get("deleted_at"):
+                    items.append(item)
+            except Exception:
+                continue
+    return items
+
+
+def _append_video_library(item: dict[str, Any]) -> dict[str, Any]:
+    item.setdefault("id", str(uuid4()))
+    item.setdefault("created_at", _now_iso())
+    with open(_video_library_file(), "a", encoding="utf-8") as f:
+        f.write(json.dumps(item, ensure_ascii=False) + "\n")
+    return item
+
+
+def _render_markdown_export(title: str, lesson_content: str, mappings: list[dict[str, str]]) -> str:
+    lines = [f"# {title}", "", "## 教案正文", lesson_content.strip(), "", "## 教学阶段与视频映射"]
+    if not mappings:
+        lines.extend(["", "- 未提供视频映射。"])
+        return "\n".join(lines)
+
+    for idx, item in enumerate(mappings, start=1):
+        stage = item.get("stage", "")
+        name = item.get("video_name", "")
+        url = item.get("video_url", "")
+        desc = item.get("description", "")
+        lines.extend([
+            "",
+            f"### {idx}. {stage or f'阶段{idx}'}",
+            f"- 视频：{name or '未命名'}",
+            f"- 链接：{url or '无'}",
+            f"- 说明：{desc or '无'}",
+        ])
+    return "\n".join(lines)
 
 
 def _trim_trace_content(content: Any, max_chars: int = 4000) -> str:
@@ -491,6 +825,10 @@ async def chat_send(req: ChatRequest) -> ChatResponse:
         chat_id=req.session_key,
     )
 
+    profile = _update_profile_from_message(req.session_key, req.message)
+    session.metadata.setdefault("teacher_profile", profile)
+    runtime.agent.sessions.save(session)
+
     session = runtime.agent.sessions.get_or_create(req.session_key)
     delta = session.messages[before:]
     chat_delta = _chat_view_from_session(delta)
@@ -522,6 +860,58 @@ async def clear_chat(session_key: str = "web:console") -> dict[str, Any]:
     runtime.agent.sessions.save(session)
     runtime.agent.sessions.invalidate(session.key)
     return {"status": "ok", "session_key": session_key}
+
+
+@app.get("/api/teacher/profile/questionnaire")
+async def teacher_profile_questionnaire(session_key: str = "web:default") -> dict[str, Any]:
+    await runtime.ensure()
+    profile = _read_teacher_profile(session_key)
+    required = [
+        "teacher_name",
+        "subject",
+        "grade_level",
+        "teaching_style",
+        "duration_preference",
+        "assessment_preference",
+        "video_style_preference",
+    ]
+    missing = [k for k in required if not str(profile.get(k, "")).strip()]
+    return {
+        "status": "ok",
+        "session_key": session_key,
+        "missing_fields": missing,
+        "profile": profile,
+        "questions": {
+            "teacher_name": "你希望我如何称呼你？",
+            "subject": "你目前教授哪门课程？",
+            "grade_level": "你主要授课的学段或年级是？",
+            "teaching_style": "你偏好的授课风格（讲授/探究/合作）？",
+            "duration_preference": "常规一节课时长是多少分钟？",
+            "assessment_preference": "你偏好的评价方式（形成性/总结性/混合）？",
+            "video_style_preference": "你希望视频偏什么风格（写实/卡通/板书演示）？",
+            "special_needs": "是否有特殊教学要求（双语、实验器材受限等）？",
+        },
+    }
+
+
+@app.get("/api/teacher/profile")
+async def get_teacher_profile(session_key: str = "web:default") -> dict[str, Any]:
+    await runtime.ensure()
+    return {"status": "ok", "profile": _read_teacher_profile(session_key)}
+
+
+@app.put("/api/teacher/profile")
+async def update_teacher_profile(req: TeacherProfileUpdateRequest) -> dict[str, Any]:
+    await runtime.ensure()
+    payload = req.model_dump()
+    session_key = payload.pop("session_key")
+    cleaned = {k: v for k, v in payload.items() if isinstance(v, str) and v.strip()}
+    profile = _save_teacher_profile(session_key, cleaned)
+    if runtime.agent:
+        session = runtime.agent.sessions.get_or_create(session_key)
+        session.metadata["teacher_profile"] = profile
+        runtime.agent.sessions.save(session)
+    return {"status": "ok", "profile": profile}
 
 
 @app.get("/api/documents")
@@ -615,6 +1005,384 @@ async def query_documents(req: DocumentQueryRequest) -> dict[str, Any]:
     raise HTTPException(status_code=400, detail="mode must be 'vector' or 'index'")
 
 
+@app.post("/api/lessons/generate-advanced")
+async def generate_advanced_lesson(req: AdvancedLessonPlanRequest) -> dict[str, Any]:
+    await runtime.ensure()
+    if not runtime.agent:
+        raise HTTPException(status_code=500, detail="agent not ready")
+
+    profile = _read_teacher_profile(req.session_key)
+    objectives = [x.strip() for x in req.learning_objectives if str(x).strip()]
+    if not objectives:
+        objectives = [
+            "学生能够准确说出本节课关键概念",
+            "学生能够完成基于本课知识的应用任务",
+        ]
+
+    selected_activities = [x.strip() for x in req.selected_activities if str(x).strip()]
+    if not selected_activities:
+        selected_activities = get_mode_activity_pack(req.teaching_mode)[:3]
+
+    output = await runtime.agent.tools.execute(
+        "lesson_plan_generate",
+        {
+            "subject": req.subject,
+            "grade": req.grade,
+            "topic": req.topic,
+            "duration_minutes": req.duration_minutes,
+            "teaching_objectives": objectives,
+            "prior_knowledge": req.prior_knowledge,
+            "learner_misconceptions": req.misconceptions,
+            "learner_interests": req.interests,
+            "key_points": req.key_points,
+            "difficult_points": req.difficulties,
+            "teaching_mode": req.teaching_mode,
+            "selected_activities": selected_activities,
+            "teacher_profile": profile,
+            "needs_quiz": req.needs_quiz,
+            "needs_rubric": req.needs_rubric,
+            "needs_differentiation": req.needs_differentiation,
+            "references": req.references,
+            "language": req.language,
+            "output_format": "json",
+        },
+    )
+
+    if isinstance(output, str) and output.startswith("Error"):
+        raise HTTPException(status_code=400, detail=output)
+
+    try:
+        parsed = json.loads(output)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"invalid lesson generation response: {exc}") from exc
+
+    lesson_plan = parsed.get("lesson_plan", {}) if isinstance(parsed, dict) else {}
+    lesson_markdown = parsed.get("lesson_markdown", "") if isinstance(parsed, dict) else ""
+    generation_prompt = parsed.get("generation_prompt", "") if isinstance(parsed, dict) else ""
+
+    report = validate_lesson_plan(
+        plan=lesson_plan if isinstance(lesson_plan, dict) else {},
+        duration_minutes=req.duration_minutes,
+        objectives=objectives,
+        needs_quiz=req.needs_quiz,
+        needs_rubric=req.needs_rubric,
+        needs_differentiation=req.needs_differentiation,
+    )
+    result = report.to_dict()
+
+    return {
+        "status": "ok",
+        "lesson_plan": lesson_plan,
+        "lesson_markdown": lesson_markdown,
+        "generation_prompt": generation_prompt,
+        "validation_report": result,
+        "validation_passed": bool(result.get("passed", False)),
+        "suggestions": [x["message"] for x in result.get("issues", [])[:8]],
+    }
+
+
+@app.get("/api/templates/lessons")
+async def get_lesson_templates(
+    subject: str = "",
+    grade: str = "",
+    teaching_mode: str = "",
+    topic: str = "",
+    limit: int = 20,
+) -> dict[str, Any]:
+    await runtime.ensure()
+    rows = list_lesson_templates(
+        templates_file=_lesson_templates_file(),
+        subject=subject,
+        grade=grade,
+        teaching_mode=teaching_mode,
+        topic=topic,
+        limit=limit,
+    )
+    return {
+        "status": "ok",
+        "count": len(rows),
+        "filters": {
+            "subject": subject,
+            "grade": grade,
+            "teaching_mode": teaching_mode,
+            "topic": topic,
+            "limit": limit,
+        },
+        "templates": rows,
+    }
+
+
+@app.get("/api/templates/activities")
+async def get_activity_packs(
+    subject: str = "",
+    teaching_mode: str = "",
+    limit: int = 50,
+) -> dict[str, Any]:
+    await runtime.ensure()
+    rows = list_activity_packs(
+        packs_file=_activity_packs_file(),
+        teaching_mode=teaching_mode,
+        subject=subject,
+        limit=limit,
+    )
+    return {
+        "status": "ok",
+        "count": len(rows),
+        "filters": {
+            "subject": subject,
+            "teaching_mode": teaching_mode,
+            "limit": limit,
+        },
+        "activities": rows,
+    }
+
+
+@app.post("/api/templates/lessons")
+async def create_lesson_template(req: LessonTemplateCreateRequest) -> dict[str, Any]:
+    await runtime.ensure()
+    payload = req.model_dump()
+    payload["id"] = payload.get("id") or f"tpl-{uuid4().hex[:10]}"
+    payload["created_at"] = _now_iso()
+    item = _append_jsonl(_lesson_templates_file(), payload)
+    return {"status": "ok", "template": item}
+
+
+@app.post("/api/templates/activities")
+async def create_activity_pack(req: ActivityPackCreateRequest) -> dict[str, Any]:
+    await runtime.ensure()
+    payload = req.model_dump()
+    payload["id"] = payload.get("id") or f"act-{uuid4().hex[:10]}"
+    payload["created_at"] = _now_iso()
+    item = _append_jsonl(_activity_packs_file(), payload)
+    return {"status": "ok", "activity": item}
+
+
+@app.post("/api/storyboards")
+async def create_storyboard(req: StoryboardCreateRequest) -> dict[str, Any]:
+    await runtime.ensure()
+    if not runtime.agent:
+        raise HTTPException(status_code=500, detail="agent not ready")
+    output = await runtime.agent.tools.execute(
+        "lesson_to_video_prompt",
+        {
+            "lesson_plan": req.lesson_plan,
+            "style": req.style,
+            "duration_seconds": req.duration_seconds,
+        },
+    )
+    try:
+        parsed = json.loads(output)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"invalid storyboard generation response: {exc}") from exc
+    video_prompt = parsed.get("video_prompt", {}) if isinstance(parsed, dict) else {}
+    storyboard_id = f"sb-{uuid4().hex[:12]}"
+    payload = {
+        "id": storyboard_id,
+        "confirmed": False,
+        "video_prompt": video_prompt,
+    }
+    _save_storyboard(storyboard_id, payload)
+    return {"status": "ok", "storyboard": payload}
+
+
+@app.get("/api/storyboards/{storyboard_id}")
+async def get_storyboard(storyboard_id: str) -> dict[str, Any]:
+    await runtime.ensure()
+    return {"status": "ok", "storyboard": _load_storyboard(storyboard_id)}
+
+
+@app.put("/api/storyboards/{storyboard_id}/segments/{segment_num}")
+async def edit_storyboard_segment(
+    storyboard_id: str,
+    segment_num: int,
+    req: StoryboardSegmentUpdateRequest,
+) -> dict[str, Any]:
+    await runtime.ensure()
+    storyboard = _load_storyboard(storyboard_id)
+    prompt = storyboard.get("video_prompt", {})
+    segments = prompt.get("segments", []) if isinstance(prompt, dict) else []
+    idx = max(1, segment_num) - 1
+    if idx >= len(segments):
+        raise HTTPException(status_code=404, detail="segment not found")
+    update_data = req.model_dump(exclude_none=True)
+    segments[idx].update(update_data)
+    if "duration_sec" in update_data:
+        segments[idx]["duration"] = update_data["duration_sec"]
+    storyboard["confirmed"] = False
+    storyboard["video_prompt"] = prompt
+    _save_storyboard(storyboard_id, storyboard)
+    return {"status": "ok", "storyboard": storyboard}
+
+
+@app.post("/api/storyboards/{storyboard_id}/confirm")
+async def confirm_storyboard(storyboard_id: str) -> dict[str, Any]:
+    await runtime.ensure()
+    storyboard = _load_storyboard(storyboard_id)
+    storyboard["confirmed"] = True
+    _save_storyboard(storyboard_id, storyboard)
+    return {"status": "ok", "storyboard": storyboard}
+
+
+@app.post("/api/storyboards/{storyboard_id}/generate-video")
+async def generate_video_from_storyboard(
+    storyboard_id: str,
+    req: StoryboardGenerateVideoRequest,
+) -> dict[str, Any]:
+    await runtime.ensure()
+    if not runtime.agent:
+        raise HTTPException(status_code=500, detail="agent not ready")
+    storyboard = _load_storyboard(storyboard_id)
+    prompt = storyboard.get("video_prompt", {})
+    segments = prompt.get("segments", []) if isinstance(prompt, dict) else []
+    if req.only_selected:
+        segments = [x for x in segments if bool(x.get("selected", True))]
+    if not segments:
+        raise HTTPException(status_code=400, detail="no selected segments to generate")
+    text_blocks = []
+    for idx, seg in enumerate(segments, start=1):
+        text_blocks.append(
+            f"Segment {idx}: scene={seg.get('scene_text') or seg.get('scene')}; voiceover={seg.get('voiceover_full') or seg.get('voiceover')}; on_screen={seg.get('on_screen_text', '')}"
+        )
+    composed_prompt = (
+        f"Create an educational video in style '{req.style}'. "
+        f"Use these storyboard segments: {' | '.join(text_blocks)}"
+    )
+    output = await runtime.agent.tools.execute(
+        "media_generate",
+        {
+            "media_type": "video",
+            "prompt": composed_prompt,
+            "ratio": req.ratio,
+            "duration": req.duration,
+        },
+    )
+    parsed: dict[str, Any]
+    try:
+        parsed = json.loads(output)
+    except Exception:
+        parsed = {"raw": output}
+    storyboard["last_generation"] = {
+        "requested_at": _now_iso(),
+        "payload": req.model_dump(),
+        "result": parsed,
+    }
+    _save_storyboard(storyboard_id, storyboard)
+    return {"status": "ok", "storyboard_id": storyboard_id, "generation": parsed}
+
+
+@app.get("/api/videos")
+async def list_videos() -> dict[str, Any]:
+    await runtime.ensure()
+    items = _read_video_library()
+    items.sort(key=lambda x: str(x.get("created_at", "")), reverse=True)
+    return {"status": "ok", "videos": items}
+
+
+@app.post("/api/videos")
+async def save_video(req: VideoLibrarySaveRequest) -> dict[str, Any]:
+    await runtime.ensure()
+    item = _append_video_library(
+        {
+            "name": req.name,
+            "description": req.description,
+            "task_id": req.task_id,
+            "video_url": req.video_url,
+            "subject": req.subject,
+            "grade": req.grade,
+            "tags": req.tags,
+            "source": "generated",
+        }
+    )
+    return {"status": "ok", "video": item}
+
+
+@app.post("/api/videos/import-local")
+async def import_local_video(req: VideoImportLocalRequest) -> dict[str, Any]:
+    await runtime.ensure()
+    base = _workspace_base()
+    src = (base / req.path).resolve() if not Path(req.path).is_absolute() else Path(req.path).resolve()
+    try:
+        src.relative_to(base)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="path outside workspace") from exc
+    if not src.exists() or not src.is_file():
+        raise HTTPException(status_code=404, detail="video file not found")
+
+    storage = base / "videos" / "assets"
+    storage.mkdir(parents=True, exist_ok=True)
+    dest = storage / f"{uuid4().hex[:10]}_{src.name}"
+    shutil.copyfile(src, dest)
+    item = _append_video_library(
+        {
+            "name": req.name,
+            "description": req.description,
+            "subject": req.subject,
+            "grade": req.grade,
+            "tags": req.tags,
+            "source": "local",
+            "local_path": str(dest.relative_to(base)),
+            "video_url": "",
+        }
+    )
+    return {"status": "ok", "video": item}
+
+
+@app.get("/api/videos/recommend")
+async def recommend_videos(query: str, top_k: int = 5) -> dict[str, Any]:
+    await runtime.ensure()
+    needle = query.strip().lower()
+    if not needle:
+        return {"status": "ok", "results": []}
+
+    candidates = []
+    for item in _read_video_library():
+        name = str(item.get("name", "")).lower()
+        desc = str(item.get("description", "")).lower()
+        tags = " ".join([str(t).lower() for t in item.get("tags", [])])
+        hay = f"{name} {desc} {tags}"
+        score = hay.count(needle)
+        if score <= 0:
+            # token overlap fallback
+            tokens = [t for t in re.split(r"\s+", needle) if t]
+            score = sum(1 for t in tokens if t in hay)
+        if score > 0:
+            candidates.append({"score": score, "video": item})
+
+    candidates.sort(key=lambda x: x["score"], reverse=True)
+    return {"status": "ok", "results": candidates[: max(1, top_k)]}
+
+
+@app.post("/api/export/lesson-video")
+async def export_lesson_video(req: ExportLessonVideoRequest) -> dict[str, Any]:
+    await runtime.ensure()
+    base = _workspace_base()
+    exports = base / "videos" / "exports"
+    exports.mkdir(parents=True, exist_ok=True)
+
+    markdown = _render_markdown_export(req.title, req.lesson_content, req.mappings)
+    export_id = f"exp-{uuid4().hex[:10]}"
+    md_path = exports / f"{export_id}.md"
+    md_path.write_text(markdown, encoding="utf-8")
+
+    fmt = req.format.strip().lower()
+    if fmt in ("markdown", "md"):
+        return {"status": "ok", "format": "markdown", "path": str(md_path.relative_to(base))}
+
+    if fmt in ("docx", "pdf"):
+        pandoc = shutil.which("pandoc")
+        if not pandoc:
+            raise HTTPException(status_code=400, detail="pandoc not installed; markdown export is available")
+        out_path = exports / f"{export_id}.{fmt}"
+        try:
+            subprocess.run([pandoc, str(md_path), "-o", str(out_path)], check=True, capture_output=True)
+        except subprocess.CalledProcessError as exc:
+            err = exc.stderr.decode("utf-8", errors="ignore") if exc.stderr else str(exc)
+            raise HTTPException(status_code=400, detail=f"pandoc conversion failed: {err}") from exc
+        return {"status": "ok", "format": fmt, "path": str(out_path.relative_to(base))}
+
+    raise HTTPException(status_code=400, detail="format must be markdown|docx|pdf")
+
+
 @app.get("/api/media/tasks/{task_id}")
 async def query_media_task(task_id: str, wait: bool = False) -> dict[str, Any]:
     await runtime.ensure()
@@ -627,6 +1395,38 @@ async def query_media_task(task_id: str, wait: bool = False) -> dict[str, Any]:
         return json.loads(output)
     except Exception:
         return {"raw": output}
+
+
+@app.get("/api/media/ark/tasks/{task_id}")
+async def query_ark_media_task(task_id: str) -> dict[str, Any]:
+    await runtime.ensure()
+    cfg = runtime.config
+    if not cfg:
+        raise HTTPException(status_code=500, detail="runtime config missing")
+    base_url = cfg.education.media.base_url.rstrip("/")
+    api_key = cfg.education.media.api_key
+    if not base_url or not api_key:
+        raise HTTPException(status_code=400, detail="education.media base_url/api_key not configured")
+
+    endpoint = f"{base_url}/api/v3/contents/generations/tasks/{task_id}"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.get(endpoint, headers=headers)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"request failed: {exc}") from exc
+
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text[:500])
+
+    try:
+        payload = resp.json()
+    except Exception:
+        payload = {"raw": resp.text}
+    return {"status": "ok", "task_id": task_id, "result": payload}
 
 
 def main() -> None:

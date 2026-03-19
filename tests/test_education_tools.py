@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 
 from nanobot.agent.tools.education_document import DocumentImportTool, DocumentSearchTool
@@ -61,3 +62,34 @@ def test_lesson_plan_generate_has_required_sections():
     assert "## 学习目标" in out
     assert "## 教学流程" in out
     assert "## 评价与作业" in out
+
+
+def test_lesson_plan_generate_advanced_json_contains_prompt_and_mode_process():
+    tool = LessonPlanGenerateTool(default_language="zh", output_format="json")
+    out = asyncio.run(tool.execute(
+        subject="初中数学",
+        grade="七年级",
+        topic="一次函数",
+        duration_minutes=45,
+        teaching_mode="讲授型",
+        teaching_objectives=[
+            "学生能够识别一次函数表达式",
+            "学生能够在情境中建立一次函数模型",
+        ],
+        prior_knowledge=["已掌握坐标系"],
+        learner_misconceptions=["容易忽略定义域条件"],
+        learner_interests=["对生活建模任务感兴趣"],
+        selected_activities=["精讲串联", "对比讲解", "当堂检测"],
+        needs_quiz=True,
+        needs_rubric=True,
+        needs_differentiation=True,
+    ))
+
+    parsed = json.loads(out)
+    plan = parsed["lesson_plan"]
+    assert parsed["status"] == "ok"
+    assert "generation_prompt" in parsed
+    assert "讲授型" in str(plan.get("teaching_mode", ""))
+    assert isinstance(plan.get("teaching_process"), list)
+    total = sum(int(x.get("minutes", 0)) for x in plan["teaching_process"])
+    assert total == 45
