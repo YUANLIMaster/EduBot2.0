@@ -81,6 +81,8 @@ const NAV_ITEMS: Array<{ key: NavKey; icon: string; label: string }> = [
   { key: "videos", icon: "🎬", label: "视频制作" },
 ];
 
+const API_BASE = process.env.NEXT_PUBLIC_NANOBOT_API_BASE || "http://127.0.0.1:8000";
+
 export default function HomePage() {
   const [nav, setNav] = useState<NavKey>("chat");
   const [sidebarPinned, setSidebarPinned] = useState(false);
@@ -140,6 +142,7 @@ export default function HomePage() {
   const [lessonNeedsDiff, setLessonNeedsDiff] = useState(true);
   const [lessonGeneratedMarkdown, setLessonGeneratedMarkdown] = useState("");
   const [lessonPrompt, setLessonPrompt] = useState("");
+  const [lessonPersonaSummary, setLessonPersonaSummary] = useState("");
   const [lessonValidationJson, setLessonValidationJson] = useState("{}");
   const [lessonTemplatesJson, setLessonTemplatesJson] = useState("[]");
 
@@ -435,8 +438,21 @@ export default function HomePage() {
       });
       setLessonGeneratedMarkdown(out.lesson_markdown || "");
       setLessonPrompt(out.generation_prompt || "");
+      setLessonPersonaSummary(out.teacher_persona_summary || "");
       setLessonValidationJson(JSON.stringify(out.validation_report || {}, null, 2));
       setExportLessonContent(out.lesson_markdown || "");
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: "assistant",
+          content:
+            `## 教案生成结果\n\n` +
+            (out.lesson_markdown || "（未返回教案正文）") +
+            `\n\n---\n**校验结果**：${out.validation_passed ? "通过" : "存在待优化项"}` +
+            (out.teacher_persona_summary ? `\n\n**教师画像摘要**：${out.teacher_persona_summary}` : ""),
+          timestamp: new Date().toISOString(),
+        },
+      ]);
       void message.success(out.validation_passed ? "教案生成完成（已通过校验）" : "教案生成完成（存在待优化项）");
     } catch (err) {
       void message.error(String(err));
@@ -659,7 +675,34 @@ export default function HomePage() {
         format: exportFormat,
       });
       setExportResult(JSON.stringify(out, null, 2));
-      void message.success("导出完成");
+      if (out.download_url) {
+        window.open(`${API_BASE}${out.download_url}`, "_blank", "noopener,noreferrer");
+      }
+      void message.success(out.status === "degraded" ? "已降级为 Markdown 导出" : "导出完成");
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onQuickDownloadLesson(format: "markdown" | "docx" | "pdf") {
+    if (!lessonGeneratedMarkdown.trim()) {
+      void message.warning("请先生成教案后再下载");
+      return;
+    }
+    setBusy(true);
+    try {
+      const out = await exportLessonVideo({
+        lesson_content: lessonGeneratedMarkdown,
+        mappings: [],
+        format,
+      });
+      setExportResult(JSON.stringify(out, null, 2));
+      if (out.download_url) {
+        window.open(`${API_BASE}${out.download_url}`, "_blank", "noopener,noreferrer");
+      }
+      void message.success(out.status === "degraded" ? "当前环境缺少 pandoc，已下载 Markdown" : `${String(out.format || format).toUpperCase()} 下载已开始`);
     } catch (err) {
       void message.error(String(err));
     } finally {
@@ -939,7 +982,13 @@ export default function HomePage() {
                     <Button type="primary" loading={busy} onClick={() => void onGenerateAdvancedLesson()}>生成详细教案</Button>
                     <Text type="secondary">将自动执行：提示词合成 → 教案生成 → 规则校验</Text>
                   </Space>
+                  <Space wrap>
+                    <Button onClick={() => void onQuickDownloadLesson("docx")} loading={busy}>下载 Word (docx)</Button>
+                    <Button onClick={() => void onQuickDownloadLesson("pdf")} loading={busy}>下载 PDF</Button>
+                    <Button onClick={() => void onQuickDownloadLesson("markdown")} loading={busy}>下载 Markdown</Button>
+                  </Space>
                   <Input.TextArea rows={12} value={lessonGeneratedMarkdown} readOnly placeholder="生成后的详细教案" />
+                  <Input.TextArea rows={3} value={lessonPersonaSummary} readOnly placeholder="教师画像摘要（由对话自动提取）" />
                   <Input.TextArea rows={8} value={lessonValidationJson} readOnly placeholder="教学逻辑校验报告" />
                   <Input.TextArea rows={8} value={lessonPrompt} readOnly placeholder="后端合成的专业提示词" />
                 </Space>

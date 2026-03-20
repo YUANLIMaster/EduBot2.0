@@ -253,7 +253,14 @@ export async function recommendVideos(query: string, topK = 5) {
 }
 
 export async function exportLessonVideo(payload: Record<string, unknown>) {
-  return request<{ status: string; format: string; path: string }>("/api/export/lesson-video", {
+  return request<{
+    status: string;
+    format: string;
+    path: string;
+    download_url?: string;
+    detail?: string;
+    available_formats?: string[];
+  }>("/api/export/lesson-video", {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -284,6 +291,7 @@ export async function generateAdvancedLesson(payload: {
     lesson_plan: Record<string, unknown>;
     lesson_markdown: string;
     generation_prompt: string;
+    teacher_persona_summary?: string;
     validation_report: Record<string, unknown>;
     validation_passed: boolean;
     suggestions: string[];

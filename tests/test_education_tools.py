@@ -93,3 +93,41 @@ def test_lesson_plan_generate_advanced_json_contains_prompt_and_mode_process():
     assert isinstance(plan.get("teaching_process"), list)
     total = sum(int(x.get("minutes", 0)) for x in plan["teaching_process"])
     assert total == 45
+
+
+def test_lesson_plan_prompt_includes_four_layer_teacher_persona():
+    tool = LessonPlanGenerateTool(default_language="zh", output_format="json")
+    out = asyncio.run(tool.execute(
+        subject="初中数学",
+        grade="七年级",
+        topic="一次函数",
+        duration_minutes=45,
+        teacher_profile={
+            "teaching_style": "探究式",
+            "persona": {
+                "basic_attributes": {
+                    "subject": "数学",
+                    "grade_level": "7年级",
+                    "class_atmosphere": "活跃互动",
+                },
+                "teaching_style": {
+                    "method_preference": "探究式",
+                    "interaction_pattern": "师生互动频繁",
+                },
+                "professional_competence": {
+                    "experience_level": "熟手教师",
+                    "development_goals": ["加强核心素养渗透"],
+                },
+                "implicit_preferences": {
+                    "education_philosophy": "建构主义",
+                },
+            },
+        },
+    ))
+
+    parsed = json.loads(out)
+    prompt = parsed.get("generation_prompt", "")
+    assert "教师画像摘要" in prompt
+    assert "method_preference=探究式" in prompt
+    assert "experience_level=熟手教师" in prompt
+    assert "education_philosophy=建构主义" in prompt

@@ -123,6 +123,25 @@ class LessonPlanGenerateTool(Tool):
         ]
         teacher_profile = teacher_profile or {}
         style_hint = str(teacher_profile.get("teaching_style", "")).strip()
+        persona = teacher_profile.get("persona", {}) if isinstance(teacher_profile, dict) else {}
+        basic_attrs = persona.get("basic_attributes", {}) if isinstance(persona, dict) else {}
+        style_attrs = persona.get("teaching_style", {}) if isinstance(persona, dict) else {}
+        prof_attrs = persona.get("professional_competence", {}) if isinstance(persona, dict) else {}
+        implicit_attrs = persona.get("implicit_preferences", {}) if isinstance(persona, dict) else {}
+        persona_summary = {
+            "subject": str(basic_attrs.get("subject", "")).strip(),
+            "grade_level": str(basic_attrs.get("grade_level", "")).strip(),
+            "student_profile": str(basic_attrs.get("student_profile", "")).strip(),
+            "class_atmosphere": str(basic_attrs.get("class_atmosphere", "")).strip(),
+            "method_preference": str(style_attrs.get("method_preference", "")).strip() or style_hint,
+            "interaction_pattern": str(style_attrs.get("interaction_pattern", "")).strip(),
+            "assessment_preference": str(style_attrs.get("assessment_preference", "")).strip(),
+            "experience_level": str(prof_attrs.get("experience_level", "")).strip(),
+            "development_goals": prof_attrs.get("development_goals", []) if isinstance(prof_attrs.get("development_goals", []), list) else [],
+            "education_philosophy": str(implicit_attrs.get("education_philosophy", "")).strip(),
+            "good_lesson_definition": str(implicit_attrs.get("good_lesson_definition", "")).strip(),
+            "personal_interests": implicit_attrs.get("personal_interests", []) if isinstance(implicit_attrs.get("personal_interests", []), list) else [],
+        }
 
         professional_prompt = self._build_professional_prompt(
             lang=lang,
@@ -139,6 +158,7 @@ class LessonPlanGenerateTool(Tool):
             difficult_points=inferred_difficult_points,
             selected_activities=activities,
             teacher_style=style_hint,
+            teacher_persona=persona_summary,
             needs_quiz=needs_quiz,
             needs_rubric=needs_rubric,
             needs_differentiation=needs_differentiation,
@@ -370,10 +390,20 @@ class LessonPlanGenerateTool(Tool):
         difficult_points: list[str],
         selected_activities: list[str],
         teacher_style: str,
+        teacher_persona: dict[str, Any],
         needs_quiz: bool,
         needs_rubric: bool,
         needs_differentiation: bool,
     ) -> str:
+        persona_lines = []
+        for key, value in teacher_persona.items():
+            if isinstance(value, list):
+                if value:
+                    persona_lines.append(f"{key}={'、'.join(str(x) for x in value)}")
+            elif str(value).strip():
+                persona_lines.append(f"{key}={value}")
+        persona_text = "；".join(persona_lines) if persona_lines else "未提供"
+
         if lang != "zh":
             return (
                 f"You are an expert {subject} curriculum specialist. Generate a detailed, classroom-ready lesson plan for {grade}. "
@@ -382,6 +412,7 @@ class LessonPlanGenerateTool(Tool):
                 f"Misconceptions: {' | '.join(misconceptions)}. Interests: {' | '.join(interests)}. "
                 f"Key points: {' | '.join(key_points)}. Difficult points: {' | '.join(difficult_points)}. "
                 f"Prioritize activities: {' | '.join(selected_activities)}. Teacher style preference: {teacher_style or 'N/A'}. "
+                f"Teacher persona profile: {persona_text}. "
                 "The process must include precise time allocation, teacher prompts, at least 3 progressive questions, "
                 "student outputs, instructional intent, differentiated support, board plan, and homework."
             )
@@ -401,6 +432,7 @@ class LessonPlanGenerateTool(Tool):
             f"并自然融入对学情的应对策略。\n"
             f"具体信息：课题={topic}；学段/年级={grade}；课时={duration_minutes}分钟；"
             f"教师风格偏好={teacher_style or '未指定'}。\n"
+            f"教师画像摘要：{persona_text}。\n"
             f"目标（学生能够）：{'；'.join(objectives)}。请扩展为可观测的三维目标。\n"
             f"学情：已有基础={'；'.join(prior_knowledge)}；常见误区={'；'.join(misconceptions)}；兴趣点={'；'.join(interests)}。\n"
             f"重难点：重点={'；'.join(key_points)}；难点={'；'.join(difficult_points)}。\n"

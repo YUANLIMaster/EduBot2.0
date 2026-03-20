@@ -16,6 +16,7 @@ import uvicorn
 import httpx
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from nanobot.agent.loop import AgentLoop
@@ -64,6 +65,7 @@ class MCPConfigUpdateRequest(BaseModel):
 
 class TeacherProfileUpdateRequest(BaseModel):
     session_key: str = "web:default"
+    persona: dict[str, Any] = Field(default_factory=dict)
     teacher_name: str = ""
     subject: str = ""
     grade_level: str = ""
@@ -208,24 +210,100 @@ def _teacher_profile_path(session_key: str) -> Path:
     return folder / f"{_safe_session_name(session_key)}.json"
 
 
+def _default_teacher_persona() -> dict[str, Any]:
+    return {
+        "basic_attributes": {
+            "subject": "",
+            "grade_level": "",
+            "student_profile": "",
+            "class_atmosphere": "",
+            "course_duration": "",
+            "resource_constraints": "",
+        },
+        "teaching_style": {
+            "method_preference": "",
+            "interaction_pattern": "",
+            "assessment_preference": "",
+            "language_style": "",
+        },
+        "professional_competence": {
+            "experience_level": "",
+            "development_goals": [],
+            "strengths": [],
+            "improvement_areas": [],
+        },
+        "implicit_preferences": {
+            "education_philosophy": "",
+            "good_lesson_definition": "",
+            "personal_interests": [],
+        },
+    }
+
+
+def _normalize_teacher_profile(session_key: str, payload: dict[str, Any] | None) -> dict[str, Any]:
+    base = payload if isinstance(payload, dict) else {}
+    persona = _default_teacher_persona()
+    src_persona = base.get("persona")
+    if isinstance(src_persona, dict):
+        for section, values in src_persona.items():
+            if isinstance(values, dict) and section in persona:
+                persona[section].update(values)
+
+    # Backward-compatible field mapping.
+    if str(base.get("subject", "")).strip() and not str(persona["basic_attributes"].get("subject", "")).strip():
+        persona["basic_attributes"]["subject"] = str(base.get("subject", "")).strip()
+    if str(base.get("grade_level", "")).strip() and not str(persona["basic_attributes"].get("grade_level", "")).strip():
+        persona["basic_attributes"]["grade_level"] = str(base.get("grade_level", "")).strip()
+    if str(base.get("duration_preference", "")).strip() and not str(persona["basic_attributes"].get("course_duration", "")).strip():
+        persona["basic_attributes"]["course_duration"] = str(base.get("duration_preference", "")).strip()
+    if str(base.get("teaching_style", "")).strip() and not str(persona["teaching_style"].get("method_preference", "")).strip():
+        persona["teaching_style"]["method_preference"] = str(base.get("teaching_style", "")).strip()
+    if str(base.get("assessment_preference", "")).strip() and not str(persona["teaching_style"].get("assessment_preference", "")).strip():
+        persona["teaching_style"]["assessment_preference"] = str(base.get("assessment_preference", "")).strip()
+    if str(base.get("special_needs", "")).strip() and not str(persona["basic_attributes"].get("resource_constraints", "")).strip():
+        persona["basic_attributes"]["resource_constraints"] = str(base.get("special_needs", "")).strip()
+
+    normalized = {
+        **base,
+        "session_key": session_key,
+        "teacher_name": str(base.get("teacher_name", "")).strip(),
+        "subject": str(base.get("subject", persona["basic_attributes"].get("subject", ""))).strip(),
+        "grade_level": str(base.get("grade_level", persona["basic_attributes"].get("grade_level", ""))).strip(),
+        "teaching_style": str(base.get("teaching_style", persona["teaching_style"].get("method_preference", ""))).strip(),
+        "duration_preference": str(base.get("duration_preference", persona["basic_attributes"].get("course_duration", ""))).strip(),
+        "assessment_preference": str(base.get("assessment_preference", persona["teaching_style"].get("assessment_preference", ""))).strip(),
+        "video_style_preference": str(base.get("video_style_preference", "")).strip(),
+        "special_needs": str(base.get("special_needs", "")).strip(),
+        "persona": persona,
+    }
+    normalized.setdefault("created_at", _now_iso())
+    normalized.setdefault("updated_at", _now_iso())
+    return normalized
+
+
 def _read_teacher_profile(session_key: str) -> dict[str, Any]:
     file_path = _teacher_profile_path(session_key)
     if not file_path.exists():
-        return {"session_key": session_key, "created_at": _now_iso(), "updated_at": _now_iso()}
+        return _normalize_teacher_profile(
+            session_key,
+            {"session_key": session_key, "created_at": _now_iso(), "updated_at": _now_iso()},
+        )
     try:
         payload = json.loads(file_path.read_text(encoding="utf-8"))
         if isinstance(payload, dict):
-            return payload
+            return _normalize_teacher_profile(session_key, payload)
     except Exception:
         pass
-    return {"session_key": session_key, "created_at": _now_iso(), "updated_at": _now_iso()}
+    return _normalize_teacher_profile(
+        session_key,
+        {"session_key": session_key, "created_at": _now_iso(), "updated_at": _now_iso()},
+    )
 
 
 def _save_teacher_profile(session_key: str, payload: dict[str, Any]) -> dict[str, Any]:
     current = _read_teacher_profile(session_key)
     merged = {**current, **payload}
-    merged["session_key"] = session_key
-    merged.setdefault("created_at", _now_iso())
+    merged = _normalize_teacher_profile(session_key, merged)
     merged["updated_at"] = _now_iso()
     _teacher_profile_path(session_key).write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
     return merged
@@ -235,7 +313,14 @@ def _update_profile_from_message(session_key: str, message: str) -> dict[str, An
     msg = message.strip()
     if not msg:
         return _read_teacher_profile(session_key)
-    updates: dict[str, str] = {}
+    updates: dict[str, Any] = {}
+    profile = _read_teacher_profile(session_key)
+    persona = _default_teacher_persona()
+    current_persona = profile.get("persona")
+    if isinstance(current_persona, dict):
+        for section, values in current_persona.items():
+            if section in persona and isinstance(values, dict):
+                persona[section].update(values)
 
     # Lightweight heuristics; user can always override via questionnaire endpoint.
     subject_map = {
@@ -251,32 +336,120 @@ def _update_profile_from_message(session_key: str, message: str) -> dict[str, An
     for k, v in subject_map.items():
         if k in lower or k in msg:
             updates["subject"] = v
+            persona["basic_attributes"]["subject"] = v
             break
 
     grade_match = re.search(r"([1-9]|[1-9][0-2])\s*年级|grade\s*([1-9]|1[0-2])", lower)
     if grade_match:
         g = grade_match.group(1) or grade_match.group(2)
         updates["grade_level"] = f"{g}年级"
+        persona["basic_attributes"]["grade_level"] = f"{g}年级"
 
     if "探究" in msg or "inquiry" in lower:
         updates["teaching_style"] = "探究式"
+        persona["teaching_style"]["method_preference"] = "探究式"
     elif "讲授" in msg or "lecture" in lower:
         updates["teaching_style"] = "讲授式"
+        persona["teaching_style"]["method_preference"] = "讲授式"
     elif "合作" in msg or "collaborative" in lower:
         updates["teaching_style"] = "合作式"
+        persona["teaching_style"]["method_preference"] = "合作式"
 
     duration_match = re.search(r"(\d{2,3})\s*分钟", msg)
     if duration_match:
         updates["duration_preference"] = f"{duration_match.group(1)}分钟"
+        persona["basic_attributes"]["course_duration"] = f"{duration_match.group(1)}分钟"
 
     if "形成性" in msg or "formative" in lower:
         updates["assessment_preference"] = "形成性评价优先"
+        persona["teaching_style"]["assessment_preference"] = "形成性评价优先"
     elif "总结性" in msg or "summative" in lower:
         updates["assessment_preference"] = "总结性评价优先"
+        persona["teaching_style"]["assessment_preference"] = "总结性评价优先"
+
+    if any(x in msg for x in ["活跃", "讨论", "互动", "展示"]) or any(x in lower for x in ["interactive", "discussion"]):
+        persona["basic_attributes"]["class_atmosphere"] = "活跃互动"
+        persona["teaching_style"]["interaction_pattern"] = "师生互动频繁"
+    elif any(x in msg for x in ["沉稳", "安静", "秩序"]) or "structured" in lower:
+        persona["basic_attributes"]["class_atmosphere"] = "沉稳有序"
+        persona["teaching_style"]["interaction_pattern"] = "教师主导"
+
+    if any(x in msg for x in ["新手教师", "刚入职", "教龄1", "教龄2"]):
+        persona["professional_competence"]["experience_level"] = "新手教师"
+    elif any(x in msg for x in ["骨干", "教研组长", "资深", "专家"]):
+        persona["professional_competence"]["experience_level"] = "专家型教师"
+
+    goal_map = {
+        "课堂管理": "提升课堂管理",
+        "核心素养": "加强核心素养渗透",
+        "跨学科": "探索跨学科融合",
+        "信息技术": "提高信息技术应用能力",
+    }
+    goals = set(persona["professional_competence"].get("development_goals", []))
+    for k, v in goal_map.items():
+        if k in msg:
+            goals.add(v)
+    if goals:
+        persona["professional_competence"]["development_goals"] = sorted(goals)
+
+    if any(x in msg for x in ["建构主义", "人文主义", "行为主义"]):
+        for candidate in ["建构主义", "人文主义", "行为主义"]:
+            if candidate in msg:
+                persona["implicit_preferences"]["education_philosophy"] = candidate
+                break
+
+    if any(x in msg for x in ["思维", "探究", "创造"]):
+        persona["implicit_preferences"]["good_lesson_definition"] = "强调学生思维深度发展"
+    elif any(x in msg for x in ["高效", "提分", "知识传递"]):
+        persona["implicit_preferences"]["good_lesson_definition"] = "强调知识高效传递"
+
+    interests = set(persona["implicit_preferences"].get("personal_interests", []))
+    for item in ["历史故事", "科技前沿", "艺术创作", "实验设计"]:
+        if item in msg:
+            interests.add(item)
+    if interests:
+        persona["implicit_preferences"]["personal_interests"] = sorted(interests)
+
+    updates["persona"] = persona
 
     if not updates:
-        return _read_teacher_profile(session_key)
+        return profile
     return _save_teacher_profile(session_key, updates)
+
+
+def _summarize_teacher_persona(profile: dict[str, Any]) -> str:
+    persona = profile.get("persona") if isinstance(profile, dict) else {}
+    if not isinstance(persona, dict):
+        return ""
+    chunks: list[str] = []
+    basic = persona.get("basic_attributes", {})
+    style = persona.get("teaching_style", {})
+    prof = persona.get("professional_competence", {})
+    implicit = persona.get("implicit_preferences", {})
+    if isinstance(basic, dict):
+        if basic.get("subject"):
+            chunks.append(f"学科={basic.get('subject')}")
+        if basic.get("grade_level"):
+            chunks.append(f"学段={basic.get('grade_level')}")
+        if basic.get("course_duration"):
+            chunks.append(f"课时偏好={basic.get('course_duration')}")
+    if isinstance(style, dict):
+        if style.get("method_preference"):
+            chunks.append(f"教学方法={style.get('method_preference')}")
+        if style.get("interaction_pattern"):
+            chunks.append(f"互动模式={style.get('interaction_pattern')}")
+    if isinstance(prof, dict):
+        if prof.get("experience_level"):
+            chunks.append(f"经验层级={prof.get('experience_level')}")
+        goals = prof.get("development_goals")
+        if isinstance(goals, list) and goals:
+            chunks.append("发展目标=" + "、".join(str(x) for x in goals[:3]))
+    if isinstance(implicit, dict):
+        if implicit.get("education_philosophy"):
+            chunks.append(f"教育理念={implicit.get('education_philosophy')}")
+        if implicit.get("good_lesson_definition"):
+            chunks.append(f"好课观={implicit.get('good_lesson_definition')}")
+    return "；".join(chunks)
 
 
 def _storyboards_dir() -> Path:
@@ -866,31 +1039,13 @@ async def clear_chat(session_key: str = "web:console") -> dict[str, Any]:
 async def teacher_profile_questionnaire(session_key: str = "web:default") -> dict[str, Any]:
     await runtime.ensure()
     profile = _read_teacher_profile(session_key)
-    required = [
-        "teacher_name",
-        "subject",
-        "grade_level",
-        "teaching_style",
-        "duration_preference",
-        "assessment_preference",
-        "video_style_preference",
-    ]
-    missing = [k for k in required if not str(profile.get(k, "")).strip()]
     return {
         "status": "ok",
         "session_key": session_key,
-        "missing_fields": missing,
+        "missing_fields": [],
         "profile": profile,
-        "questions": {
-            "teacher_name": "你希望我如何称呼你？",
-            "subject": "你目前教授哪门课程？",
-            "grade_level": "你主要授课的学段或年级是？",
-            "teaching_style": "你偏好的授课风格（讲授/探究/合作）？",
-            "duration_preference": "常规一节课时长是多少分钟？",
-            "assessment_preference": "你偏好的评价方式（形成性/总结性/混合）？",
-            "video_style_preference": "你希望视频偏什么风格（写实/卡通/板书演示）？",
-            "special_needs": "是否有特殊教学要求（双语、实验器材受限等）？",
-        },
+        "questions": {},
+        "message": "画像由 Agent 基于对话自动提取，当前接口用于查看与微调。",
     }
 
 
@@ -905,7 +1060,10 @@ async def update_teacher_profile(req: TeacherProfileUpdateRequest) -> dict[str, 
     await runtime.ensure()
     payload = req.model_dump()
     session_key = payload.pop("session_key")
+    persona_payload = payload.pop("persona", {})
     cleaned = {k: v for k, v in payload.items() if isinstance(v, str) and v.strip()}
+    if isinstance(persona_payload, dict) and persona_payload:
+        cleaned["persona"] = persona_payload
     profile = _save_teacher_profile(session_key, cleaned)
     if runtime.agent:
         session = runtime.agent.sessions.get_or_create(session_key)
@@ -1012,6 +1170,7 @@ async def generate_advanced_lesson(req: AdvancedLessonPlanRequest) -> dict[str, 
         raise HTTPException(status_code=500, detail="agent not ready")
 
     profile = _read_teacher_profile(req.session_key)
+    persona_summary = _summarize_teacher_persona(profile)
     objectives = [x.strip() for x in req.learning_objectives if str(x).strip()]
     if not objectives:
         objectives = [
@@ -1075,6 +1234,7 @@ async def generate_advanced_lesson(req: AdvancedLessonPlanRequest) -> dict[str, 
         "lesson_plan": lesson_plan,
         "lesson_markdown": lesson_markdown,
         "generation_prompt": generation_prompt,
+        "teacher_persona_summary": persona_summary,
         "validation_report": result,
         "validation_passed": bool(result.get("passed", False)),
         "suggestions": [x["message"] for x in result.get("issues", [])[:8]],
@@ -1366,21 +1526,60 @@ async def export_lesson_video(req: ExportLessonVideoRequest) -> dict[str, Any]:
 
     fmt = req.format.strip().lower()
     if fmt in ("markdown", "md"):
-        return {"status": "ok", "format": "markdown", "path": str(md_path.relative_to(base))}
+        relative = str(md_path.relative_to(base))
+        return {
+            "status": "ok",
+            "format": "markdown",
+            "path": relative,
+            "download_url": f"/api/files/download?path={relative}",
+            "available_formats": ["markdown", "docx", "pdf"],
+        }
 
     if fmt in ("docx", "pdf"):
         pandoc = shutil.which("pandoc")
         if not pandoc:
-            raise HTTPException(status_code=400, detail="pandoc not installed; markdown export is available")
+            relative = str(md_path.relative_to(base))
+            return {
+                "status": "degraded",
+                "format": "markdown",
+                "path": relative,
+                "download_url": f"/api/files/download?path={relative}",
+                "detail": "pandoc not installed; fallback to markdown",
+                "available_formats": ["markdown"],
+            }
         out_path = exports / f"{export_id}.{fmt}"
         try:
             subprocess.run([pandoc, str(md_path), "-o", str(out_path)], check=True, capture_output=True)
         except subprocess.CalledProcessError as exc:
             err = exc.stderr.decode("utf-8", errors="ignore") if exc.stderr else str(exc)
             raise HTTPException(status_code=400, detail=f"pandoc conversion failed: {err}") from exc
-        return {"status": "ok", "format": fmt, "path": str(out_path.relative_to(base))}
+        relative = str(out_path.relative_to(base))
+        return {
+            "status": "ok",
+            "format": fmt,
+            "path": relative,
+            "download_url": f"/api/files/download?path={relative}",
+            "available_formats": ["markdown", "docx", "pdf"],
+        }
 
     raise HTTPException(status_code=400, detail="format must be markdown|docx|pdf")
+
+
+@app.get("/api/files/download")
+async def download_file(path: str):
+    await runtime.ensure()
+    cfg = runtime.config
+    assert cfg is not None
+    base = cfg.workspace_path.resolve()
+    target = (base / path).resolve() if not Path(path).is_absolute() else Path(path).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail="path outside workspace") from exc
+
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="file not found")
+    return FileResponse(path=target, filename=target.name, media_type="application/octet-stream")
 
 
 @app.get("/api/media/tasks/{task_id}")
